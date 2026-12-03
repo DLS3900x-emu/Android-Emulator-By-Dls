@@ -10,3 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 aetheron-core = { path = "../core" }
+aetheron-boot = { path = "../boot" }
+aetheron-disk = { path = "../disk" }
+aetheron-net = { path = "../net" }
+aetheron-devices = { path = "../devices" }
+aetheron-host = { path = "../host" }
+aetheron-whpx = { path = "../whpx" }

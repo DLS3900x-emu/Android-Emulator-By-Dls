@@ -12,7 +12,13 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "aetheron-app"
 version = "0.1.0"
 dependencies = [
+ "aetheron-boot",
  "aetheron-core",
+ "aetheron-devices",
+ "aetheron-disk",
+ "aetheron-host",
+ "aetheron-net",
+ "aetheron-whpx",
 ]
 
 [[package]]
