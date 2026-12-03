@@ -1,0 +1,12 @@
+[package]
+name = "aetheron-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Aetheron"
+path = "src/main.rs"
+
+[dependencies]
+aetheron-core = { path = "../core" }
