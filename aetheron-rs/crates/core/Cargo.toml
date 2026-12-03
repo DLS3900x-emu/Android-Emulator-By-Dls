@@ -1,0 +1,8 @@
+[package]
+name = "aetheron-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared traits and helpers for the Aetheron Android emulator: guest memory, device interfaces, logging"
+
+[dependencies]
