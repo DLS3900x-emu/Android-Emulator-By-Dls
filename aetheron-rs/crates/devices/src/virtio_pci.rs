@@ -9,7 +9,7 @@
 //! space (the bus needs plain `&[u8; 256]` access) and mirrors the two bits
 //! of it the interrupt path needs (INTx disable, interrupt status).
 
-use aetheron_core::pci::default_config_write;
+use aetheron_core::pci::{bar2_base, bar2_base_valid, bar2_config_write, bar2_view, default_config_write, memory_enabled};
 use aetheron_core::{le, trace, trace_once, GuestMemory, IrqSink, PciDevice};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,6 +21,7 @@ const CAP_COMMON: u8 = 1;
 const CAP_NOTIFY: u8 = 2;
 const CAP_ISR: u8 = 3;
 const CAP_DEVICE: u8 = 4;
+const CAP_SHARED_MEMORY: u8 = 8;
 const COMMON_OFF: u32 = 0x0000;
 const ISR_OFF: u64 = 0x1000;
 const DEVICE_OFF: u64 = 0x2000;
@@ -426,6 +427,13 @@ pub trait VirtioDevice: Send {
     fn write_device_config(&mut self, _t: &mut Transport, _offset: u32, _size: u8, _value: u32) {}
     fn on_reset(&mut self, _t: &mut Transport) {}
     fn on_driver_ok(&mut self, _t: &mut Transport) {}
+    /// Access inside the shared-memory BAR2 (offset relative to the BAR).
+    fn bar2_read(&mut self, _t: &mut Transport, _offset: u64, _size: u8) -> u64 {
+        0
+    }
+    fn bar2_write(&mut self, _t: &mut Transport, _offset: u64, _size: u8, _value: u64) {}
+    /// BAR2 moved or decoding toggled; `base` is the guest address of BAR2, or 0 when it is not usable.
+    fn on_bar2_changed(&mut self, _t: &mut Transport, _base: u64) {}
 }
 
 /// Transport plus device; what the host-side handles lock.
@@ -497,6 +505,29 @@ fn add_capability(c: &mut [u8; 256], ptr: &mut u8, ty: u8, offset: u32, length: 
 /// Config-space write rules shared by all virtio functions: BAR0, command
 /// (I/O, memory, bus master, INTx disable) and the cache/latency/interrupt
 /// line bytes are writable, everything else is read-only.
+/// Appends a shared-memory capability (virtio 1.2 4.1.4.7, `virtio_pci_cap64`,
+/// cfg_type 8, 24 bytes) after the last capability in the list.
+pub fn add_shared_memory_cap(c: &mut [u8; 256], bar: u8, shm_id: u8, offset: u64, length: u64) {
+    let mut tail = 0x40usize;
+    while c[tail + 1] != 0 {
+        tail = c[tail + 1] as usize;
+    }
+    let p = tail + ((c[tail + 2] as usize + 3) & !3);
+    c[p] = 0x09;
+    c[p + 1] = 0;
+    c[p + 2] = 24;
+    c[p + 3] = CAP_SHARED_MEMORY;
+    c[p + 4] = bar;
+    c[p + 5] = shm_id;
+    c[p + 6] = 0;
+    c[p + 7] = 0;
+    le::put_u32(c, p + 8, offset as u32);
+    le::put_u32(c, p + 12, length as u32);
+    le::put_u32(c, p + 16, (offset >> 32) as u32);
+    le::put_u32(c, p + 20, (length >> 32) as u32);
+    c[tail + 1] = p as u8;
+}
+
 pub fn config_write_rules(c: &mut [u8; 256], bar0_size: u32, offset: u16, size: u8, value: u32) {
     for i in 0..size as usize {
         let o = offset as usize + i;
@@ -536,6 +567,7 @@ pub struct VirtioPci<D: VirtioDevice> {
     cfg: [u8; 256],
     core: Arc<Mutex<Core<D>>>,
     int_status: Arc<AtomicBool>,
+    bar2_size: u64,
 }
 
 impl<D: VirtioDevice> VirtioPci<D> {
@@ -561,7 +593,16 @@ impl<D: VirtioDevice> VirtioPci<D> {
         add_capability(&mut c, &mut ptr, CAP_DEVICE, DEVICE_OFF as u32, 0x1000, 0);
         let int_status = Arc::new(AtomicBool::new(false));
         t.intx = IntxLine::new(int_status.clone());
-        VirtioPci { cfg: c, core: Arc::new(Mutex::new(Core { t, dev })), int_status }
+        VirtioPci { cfg: c, core: Arc::new(Mutex::new(Core { t, dev })), int_status, bar2_size: 0 }
+    }
+
+    /// Adds a 64-bit prefetchable BAR2 of `size` bytes (a power of two) that is
+    /// advertised as shared memory region `shm_id` covering the whole BAR.
+    pub fn with_shared_memory(mut self, shm_id: u8, size: u64) -> Self {
+        self.bar2_size = size;
+        self.cfg[0x18] = 0x0C;
+        add_shared_memory_cap(&mut self.cfg, 2, shm_id, 0, size);
+        self
     }
 
     /// The shared core, for host-side handles (input injection, vsock streams ...).
@@ -595,13 +636,40 @@ impl<D: VirtioDevice> PciDevice for VirtioPci<D> {
     fn bar_write(&mut self, offset: u64, size: u8, value: u64) {
         self.lock().bar_write(offset, size, value)
     }
+    fn bar2_size(&self) -> u64 {
+        self.bar2_size
+    }
+    fn bar2_read(&mut self, offset: u64, size: u8) -> u64 {
+        let mut g = self.lock();
+        let Core { t, dev } = &mut *g;
+        dev.bar2_read(t, offset, size)
+    }
+    fn bar2_write(&mut self, offset: u64, size: u8, value: u64) {
+        let mut g = self.lock();
+        let Core { t, dev } = &mut *g;
+        dev.bar2_write(t, offset, size, value)
+    }
+    fn on_bar2_changed(&mut self) {
+        let base = bar2_base(&self.cfg);
+        let usable = memory_enabled(&self.cfg) && bar2_base_valid(base, self.bar2_size);
+        let mut g = self.lock();
+        let Core { t, dev } = &mut *g;
+        dev.on_bar2_changed(t, if usable { base } else { 0 });
+    }
     fn set_irq(&mut self, sink: Arc<dyn IrqSink>, gsi: u32) {
         let mut g = self.lock();
         g.t.intx.sink = Some(sink);
         g.t.intx.gsi = gsi;
     }
     fn config_write(&mut self, offset: u16, size: u8, value: u32) {
+        let before = bar2_view(&self.cfg);
         config_write_rules(&mut self.cfg, BAR0_SIZE, offset, size, value);
+        if self.bar2_size != 0 {
+            bar2_config_write(&mut self.cfg, self.bar2_size, offset, size, value);
+            if bar2_view(&self.cfg) != before {
+                self.on_bar2_changed();
+            }
+        }
         let disabled = self.cfg[5] & 0x04 != 0;
         self.lock().t.intx.disabled = disabled;
     }
