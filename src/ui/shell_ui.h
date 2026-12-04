@@ -38,6 +38,7 @@ enum UiCmd : UINT {
     kUiEdDone,
     kUiEdClear,
     kUiInstallApk,
+    kUiArmTranslation,  // add the ARM translator from a Google emulator image
 };
 
 // What can be dragged out of the controls editor.

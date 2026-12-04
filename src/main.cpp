@@ -41,6 +41,7 @@
 #include "disk/composite_disk.h"
 #include "disk/disk_config.h"
 #include "host/adb_client.h"
+#include "host/android_image.h"
 #include "host/oemlock.h"
 #include "host/vsock_stream.h"
 #include "host/zip_reader.h"
@@ -738,7 +739,7 @@ int64_t HostFileSize(const std::wstring& file) {
 // Explains the installer's most common refusal in plain words.
 std::string ExplainInstallError(const std::string& msg) {
     if (msg.find("NO_MATCHING_ABIS") != std::string::npos)
-        return "this app is built only for ARM phones; this Android image runs x86_64 apps only";
+        return "this app is built only for ARM phones: turn on ARM translation in Settings first";
     return msg;
 }
 
@@ -955,6 +956,210 @@ bool AdbInstallBundle(AdbClient& adb, const std::wstring& file, std::string* mes
 bool HasExtension(const std::wstring& file, const wchar_t* ext) {
     const size_t n = wcslen(ext);
     return file.size() > n && _wcsicmp(file.c_str() + file.size() - n, ext) == 0;
+}
+
+// ---- ARM translation: Google's libndk_translation from an x86_64 emulator image ----
+const char kNbImageGuest[] = "/data/local/tmp/aetheron_nb.erofs";
+const char kNbScriptGuest[] = "/data/local/tmp/aetheron_nb.sh";
+
+bool ArmTranslationActive(AdbClient& adb) {
+    std::string out, err;
+    adb.Shell("getprop ro.dalvik.vm.native.bridge; getprop ro.product.cpu.abilist", &out, &err);
+    return out.find("libndk_translation.so") != std::string::npos && out.find("arm64-v8a") != std::string::npos;
+}
+
+// Opens a session running as root with /system writable. Reboots once if the
+// first remount asks for it (it sets up the overlay on the first use).
+bool OpenRootWritable(std::unique_ptr<AdbSession>* s, std::string* message) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::string out, err;
+        *s = std::make_unique<AdbSession>();
+        if (!(*s)->Open(30, message)) return false;
+        (*s)->adb.Run("root:", nullptr, &out, &err);
+        if (out.find("cannot run as root") != std::string::npos) {
+            *message = "this Android build does not allow root (a userdebug image is needed)";
+            return false;
+        }
+        if (out.find("restarting") != std::string::npos) {
+            Sleep(2000);  // adbd restarts as root
+            *s = std::make_unique<AdbSession>();
+            if (!(*s)->Open(30, message)) return false;
+        }
+        out.clear();
+        (*s)->adb.Shell("id -u", &out, &err);
+        if (Trim(out) != "0") {
+            *message = "could not become root inside Android";
+            return false;
+        }
+        out.clear();
+        (*s)->adb.Run("remount:", nullptr, &out, &err);
+        Log("arm: remount: %s", LastLine(out).c_str());
+        out.clear();
+        (*s)->adb.Shell("touch /system/.aetheron_rw && rm /system/.aetheron_rw && echo rw-ok", &out, &err);
+        if (out.find("rw-ok") != std::string::npos) return true;
+        if (attempt == 0) {
+            SetStatus("ARM translation: restarting Android once to make the system writable ...");
+            (*s)->adb.Shell("reboot", &out, &err);
+            Sleep(5000);
+            if (!WaitAndroidReady(600)) {
+                *message = "Android did not come back after the restart";
+                return false;
+            }
+        }
+    }
+    *message = "the Android system could not be made writable (adb remount failed)";
+    return false;
+}
+
+// `image` is Google's system-image zip (system-images;android-NN;google_apis*;x86_64)
+// or the system.img from inside it.
+bool InstallArmTranslation(const std::wstring& image, std::string* message) {
+    std::wstring sysimg = image, temp;
+    if (HasExtension(image, L".zip")) {
+        ZipReader zip;
+        if (!zip.Open(image, message)) return false;
+        const ZipEntry* entry = nullptr;
+        for (const ZipEntry& e : zip.entries()) {
+            const std::string& n = e.name;
+            if (n == "system.img" || (n.size() > 11 && n.compare(n.size() - 11, 11, "/system.img") == 0)) entry = &e;
+        }
+        if (!entry) {
+            *message = "this zip is not a Google emulator system image (no system.img inside)";
+            return false;
+        }
+        temp = g.s.cache_dir + L"\\google_system.img";
+        SetStatus("ARM translation: unpacking system.img from the zip (about 3 GB, takes a minute) ...");
+        if (!zip.ExtractToFile(*entry, temp, message)) return false;
+        sysimg = temp;
+    }
+    struct Cleanup {
+        std::wstring f;
+        ~Cleanup() { if (!f.empty()) DeleteFileW(f.c_str()); }
+    } cleanup{temp};
+
+    FILE* f = _wfopen(sysimg.c_str(), L"rb");
+    if (!f) {
+        *message = "cannot open the image";
+        return false;
+    }
+    std::vector<ByteRange> ranges;
+    if (!FindLogicalPartition(f, "system", &ranges, message)) {
+        fclose(f);
+        return false;
+    }
+    uint64_t total = 0;
+    for (const ByteRange& r : ranges) total += r.size;
+
+    std::unique_ptr<AdbSession> s;
+    if (!OpenRootWritable(&s, message)) {
+        fclose(f);
+        return false;
+    }
+    std::string out, err;
+    s->adb.Shell(std::string("rm -f ") + kNbImageGuest, &out, &err);
+    if (!AdbCopyTo(s->adb, g.s.base_dir + L"\\config\\aetheron_arm_translation.sh", kNbScriptGuest, message)) {
+        fclose(f);
+        *message = "cannot copy config\\aetheron_arm_translation.sh: " + *message;
+        return false;
+    }
+
+    SetStatus("ARM translation: copying the translator source into Android (" + std::to_string(total >> 20) +
+              " MB) ...");
+    size_t idx = 0;
+    uint64_t left = ranges.empty() ? 0 : ranges[0].size;
+    if (!ranges.empty()) _fseeki64(f, int64_t(ranges[0].offset), SEEK_SET);
+    auto input = [&](uint8_t* buf, size_t max) -> size_t {
+        while (idx < ranges.size() && left == 0) {
+            if (++idx < ranges.size()) {
+                left = ranges[idx].size;
+                _fseeki64(f, int64_t(ranges[idx].offset), SEEK_SET);
+            }
+        }
+        if (idx >= ranges.size()) return 0;
+        const size_t n = fread(buf, 1, size_t(std::min<uint64_t>(max, left)), f);
+        left -= n;
+        if (n == 0) left = 0, idx = ranges.size();
+        return n;
+    };
+    out.clear();
+    const bool sent = s->adb.Run(std::string("exec:head -c ") + std::to_string(total) + " > " + kNbImageGuest +
+                                     " && echo aetheron-copied",
+                                 input, &out, &err);
+    fclose(f);
+    if (!sent || out.find("aetheron-copied") == std::string::npos) {
+        *message = "copy into Android failed: " + (sent ? LastLine(out) : err);
+        s->adb.Shell(std::string("rm -f ") + kNbImageGuest, &out, &err);
+        return false;
+    }
+
+    SetStatus("ARM translation: installing the translator ...");
+    out.clear();
+    s->adb.Shell(std::string("sh ") + kNbScriptGuest + " " + kNbImageGuest + " 2>&1; rm -f " + kNbScriptGuest, &out,
+                 &err);
+    Log("arm: install script output:\n%s", out.c_str());
+    if (out.find("AETHERON_NB_OK") == std::string::npos) {
+        const size_t p = out.find("AETHERON_ERR: ");
+        *message = p != std::string::npos ? Trim(out.substr(p + 14, out.find('\n', p) - p - 14)) : LastLine(out);
+        return false;
+    }
+
+    SetStatus("ARM translation: restarting Android to switch it on ...");
+    s->adb.Shell("reboot", &out, &err);
+    s.reset();
+    Sleep(5000);
+    if (!WaitAndroidReady(600)) {
+        *message = "installed, but Android did not finish restarting";
+        return false;
+    }
+    AdbSession check;
+    if (!check.Open(10, message)) return false;
+    if (!ArmTranslationActive(check.adb)) {
+        *message = "files were installed but Android did not switch the translator on (see trace.log)";
+        return false;
+    }
+    return true;
+}
+
+void StartArmTranslationInstall(const std::wstring& image) {
+    if (g.adb_busy.exchange(true)) {
+        SetStatus("still busy with the previous install or copy");
+        return;
+    }
+    std::thread([image] {
+        struct Done {
+            ~Done() { g.adb_busy = false; }
+        } done;
+        {
+            AdbSession s;
+            std::string err;
+            if (!s.Open(5, &err) || !AndroidReady(s.adb)) {
+                SetStatus("ARM translation: wait until Android has started, then try again");
+                return;
+            }
+            if (ArmTranslationActive(s.adb)) {
+                SetStatus("ARM translation is already on: ARM64 apps and games can be installed");
+                return;
+            }
+        }
+        std::string msg;
+        const bool ok = InstallArmTranslation(image, &msg);
+        Log("arm: install %s (%s)", ok ? "ok" : "FAILED", msg.c_str());
+        SetStatus(ok ? "ARM translation is on: ARM64 apps and games can now be installed"
+                     : "ARM translation failed: " + msg);
+    }).detach();
+}
+
+void PickArmTranslationImage(HWND hwnd) {
+    wchar_t buf[2048] = L"";
+    OPENFILENAMEW o = {};
+    o.lStructSize = sizeof(o);
+    o.hwndOwner = hwnd;
+    o.lpstrFilter = L"Google x86_64 emulator image (*.zip, system.img)\0*.zip;*.img\0All files\0*.*\0";
+    o.lpstrFile = buf;
+    o.nMaxFile = 2048;
+    o.lpstrTitle = L"Choose Google's x86_64 emulator image for the same Android version";
+    o.Flags = OFN_FILEMUSTEXIST | OFN_EXPLORER | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&o)) StartArmTranslationInstall(buf);
 }
 
 // Installs .apk / .xapk files and copies any other file into Android's
@@ -1730,6 +1935,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case kUiRecents: TapKey(580); return 0;  // KEY_APPSELECT
                 case kUiFullscreen: ToggleFullscreen(); return 0;
                 case kUiInstallApk: PickAndInstall(hwnd); return 0;
+                case kUiArmTranslation: PickArmTranslationImage(hwnd); return 0;
                 case kUiScreenshot: SaveScreenshot(); return 0;
                 case kUiSettings: ToggleSettings(); return 0;
                 case kUiSaveSettings:

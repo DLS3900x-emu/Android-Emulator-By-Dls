@@ -592,6 +592,7 @@ void ShellUi::DrawSettings(HDC dc, const RECT& area) {
             button(L"Collect logs into a zip", L"Collect", kUiCollectLogs, row_h, ctl_w);
             button(L"Aetheron folder", L"Open", kUiOpenFolder, row_h, ctl_w);
             button(L"Install an app (.apk, .xapk) / copy a file", L"Choose file...", kUiInstallApk, row_h, ctl_w);
+            button(L"ARM translation (ARM64 games, e.g. Free Fire)", L"Add from image...", kUiArmTranslation, row_h, ctl_w);
             break;
         default:
             saved_page = false;
