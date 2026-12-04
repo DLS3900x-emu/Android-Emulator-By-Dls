@@ -22,6 +22,18 @@ pub trait PciDevice: Send {
     fn bar_read(&mut self, offset: u64, size: u8) -> u64;
     fn bar_write(&mut self, offset: u64, size: u8, value: u64);
 
+    /// Size of the optional 64-bit prefetchable BAR2 (a power of two); 0 = absent.
+    fn bar2_size(&self) -> u64 {
+        0
+    }
+    /// Memory access inside BAR2; `offset` is relative to the BAR.
+    fn bar2_read(&mut self, _offset: u64, _size: u8) -> u64 {
+        0
+    }
+    fn bar2_write(&mut self, _offset: u64, _size: u8, _value: u64) {}
+    /// The guest moved BAR2 or toggled memory decoding.
+    fn on_bar2_changed(&mut self) {}
+
     /// Called once by the bus: the sink to raise INTA# on, and the GSI it is wired to.
     fn set_irq(&mut self, sink: Arc<dyn IrqSink>, gsi: u32);
 
@@ -29,7 +41,15 @@ pub trait PciDevice: Send {
     /// devices that need more override this and call `default_config_write`.
     fn config_write(&mut self, offset: u16, size: u8, value: u32) {
         let bar0 = self.bar0_size();
+        let bar2 = self.bar2_size();
+        let before = bar2_view(self.config());
         default_config_write(self.config_mut(), bar0, offset, size, value);
+        if bar2 != 0 {
+            bar2_config_write(self.config_mut(), bar2, offset, size, value);
+            if bar2_view(self.config()) != before {
+                self.on_bar2_changed();
+            }
+        }
     }
 
     fn config_read(&self, offset: u16, size: u8) -> u32 {
@@ -71,6 +91,40 @@ pub fn default_config_write(c: &mut [u8; 256], bar0_size: u32, offset: u16, size
             _ => c[o] = b,
         }
     }
+}
+
+/// Config bytes 0x18..0x20 hold BAR2 (64-bit, prefetchable). Like BAR0, an
+/// all-ones probe leaves the size mask in the register for the guest to read.
+pub fn bar2_config_write(c: &mut [u8; 256], bar2_size: u64, offset: u16, size: u8, value: u32) {
+    let mask = !bar2_size.wrapping_sub(1);
+    for i in 0..size as usize {
+        let o = offset as usize + i;
+        if !(0x18..0x20).contains(&o) {
+            continue;
+        }
+        let k = o - 0x18;
+        let b = (value >> (8 * i)) as u8;
+        let m = (mask >> (8 * k)) as u8;
+        c[o] = if k == 0 { (b & m & 0xF0) | 0x0C } else { b & m };
+    }
+}
+
+/// Current BAR2 base as programmed by the guest (type bits masked off).
+pub fn bar2_base(c: &[u8; 256]) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&c[0x18..0x20]);
+    u64::from_le_bytes(b) & !0xF
+}
+
+/// (BAR2 base, memory decoding enabled): what a BAR2 owner must track.
+pub fn bar2_view(c: &[u8; 256]) -> (u64, bool) {
+    (bar2_base(c), memory_enabled(c))
+}
+
+/// True when `base` is a usable BAR2 address: above 4 GiB and not a
+/// leftover sizing probe (which would wrap or exceed 48 bits).
+pub fn bar2_base_valid(base: u64, size: u64) -> bool {
+    base >= (1 << 32) && base.checked_add(size).map_or(false, |e| e < (1 << 48))
 }
 
 /// Fills the identity part of a config space.
@@ -116,5 +170,22 @@ mod tests {
         assert_eq!(c[0x05], 0);
         default_config_write(&mut c, 0x4000, 0x00, 4, 0); // ids are read-only
         assert_eq!(c[0], 0xF4);
+    }
+
+    #[test]
+    fn bar2_probe_and_program() {
+        let size = 4u64 << 30;
+        let mut c = [0u8; 256];
+        init_config(&mut c, 0x1AF4, 0x1050, 0x038000, 0x1AF4, 0x0010);
+        bar2_config_write(&mut c, size, 0x18, 4, 0xFFFF_FFFF);
+        bar2_config_write(&mut c, size, 0x1C, 4, 0xFFFF_FFFF);
+        assert_eq!(u32::from_le_bytes([c[0x18], c[0x19], c[0x1A], c[0x1B]]), 0xC);
+        assert_eq!(u32::from_le_bytes([c[0x1C], c[0x1D], c[0x1E], c[0x1F]]), 0xFFFF_FFFF);
+        assert!(!bar2_base_valid(bar2_base(&c), size));
+        bar2_config_write(&mut c, size, 0x18, 4, 0);
+        bar2_config_write(&mut c, size, 0x1C, 4, 0x40);
+        assert_eq!(bar2_base(&c), 0x40_0000_0000);
+        assert_eq!(c[0x18] & 0xF, 0xC);
+        assert!(bar2_base_valid(0x40_0000_0000, size));
     }
 }

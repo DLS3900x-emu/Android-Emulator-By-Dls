@@ -14,6 +14,11 @@ pub trait GuestMemory: Send + Sync {
     fn read(&self, gpa: u64, buf: &mut [u8]) -> bool;
     /// Copies `buf` to guest address `gpa`; false if any byte is outside RAM.
     fn write(&self, gpa: u64, buf: &[u8]) -> bool;
+    /// Host pointer to `len` bytes of guest RAM at `gpa` (for host components
+    /// that read and write guest pages directly); `None` if not one RAM region.
+    fn host_ptr(&self, _gpa: u64, _len: usize) -> Option<*mut u8> {
+        None
+    }
 
     fn read_u16(&self, gpa: u64) -> Option<u16> {
         let mut b = [0u8; 2];
@@ -136,6 +141,10 @@ impl HostRam {
 }
 
 impl GuestMemory for HostRam {
+    fn host_ptr(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+        self.locate(gpa, len)
+    }
+
     fn read(&self, gpa: u64, buf: &mut [u8]) -> bool {
         match self.locate(gpa, buf.len()) {
             // SAFETY: `locate` guarantees buf.len() bytes inside an allocation; `buf` is host-owned.
@@ -169,6 +178,14 @@ impl VecMemory {
 }
 
 impl GuestMemory for VecMemory {
+    fn host_ptr(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+        let mut m = self.0.lock().unwrap();
+        let end = (gpa as usize).checked_add(len)?;
+        if end > m.len() {
+            return None;
+        }
+        Some(m.as_mut_ptr().wrapping_add(gpa as usize))
+    }
     fn read(&self, gpa: u64, buf: &mut [u8]) -> bool {
         let m = self.0.lock().unwrap();
         let end = gpa as usize + buf.len();
