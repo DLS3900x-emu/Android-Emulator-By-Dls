@@ -31,6 +31,10 @@ pub struct Settings {
     pub first_boot_setup: bool,
     pub custom_launcher: bool,
     pub adb_bridge: bool,
+    /// Graphics renderer (`gpu_renderer` in aetheron.ini).
+    pub gpu_renderer: GpuRenderer,
+    /// Android Emulator folder with lib64\\libgfxstream_backend.dll; empty = not found.
+    pub gpu_dir: PathBuf,
     pub cmdline_extra: String,
 }
 
