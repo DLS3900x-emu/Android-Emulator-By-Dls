@@ -167,6 +167,15 @@ impl<'a> AdbClient<'a> {
         self.run(&format!("shell:{cmd}"), None, output)
     }
 
+    /// Rebuilds a client on an already connected stream (see `arm_translation::OwnedSession`).
+    pub(crate) fn resume(stream: &'a mut dyn ByteStream, max_payload: u32, next_local_id: u32) -> Self {
+        AdbClient { stream, max_payload, next_local_id }
+    }
+
+    pub(crate) fn next_local_id(&self) -> u32 {
+        self.next_local_id
+    }
+
     pub fn max_payload(&self) -> u32 {
         self.max_payload
     }
