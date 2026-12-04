@@ -54,7 +54,7 @@ pub fn last_line(text: &str) -> String {
 /// Explains the installer's most common refusal in plain words.
 pub fn explain_install_error(msg: &str) -> String {
     if msg.contains("NO_MATCHING_ABIS") {
-        "this app is built only for ARM phones; this Android image runs x86_64 apps only".into()
+        "this app is built only for ARM phones: turn on ARM translation in Settings first".into()
     } else {
         msg.to_string()
     }
