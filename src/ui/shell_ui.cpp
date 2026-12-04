@@ -24,10 +24,12 @@ constexpr COLORREF kTrackOff = RGB(58, 60, 66), kKnobOff = RGB(170, 174, 182);
 enum Icon {
     kGlyphMenu, kGlyphSettings, kGlyphBack, kGlyphHome, kGlyphRecents, kGlyphFullscreen, kGlyphCamera,
     kGlyphConsole, kGlyphFolder, kGlyphLogs, kGlyphKeyboard, kGlyphMinimize, kGlyphMaximize, kGlyphRestore,
-    kGlyphClose, kGlyphPrev, kGlyphNext, kIconTap, kIconRepeat, kIconDpad, kIconSwipe, kIconInstall
+    kGlyphClose, kGlyphPrev, kGlyphNext, kIconTap, kIconRepeat, kIconDpad, kIconSwipe, kIconInstall,
+    kGlyphVolUp, kGlyphVolDown
 };
 
-const wchar_t* const kPages[] = {L"Performance", L"Display", L"Network", L"Android", L"Tools", L"About"};
+const wchar_t* const kPages[] = {L"Performance", L"Display",  L"Graphics", L"Network",
+                                 L"Shortcuts",   L"User data", L"Advanced", L"About"};
 
 struct Resolution {
     uint32_t w, h;
@@ -130,6 +132,12 @@ void DrawIcon(HDC dc, const RECT& r, int icon, COLORREF color, float size = 17.0
             box(1.5f, 2.5f, 13, 11, 2);
             poly({4.5f, 6, 7, 8, 4.5f, 10}, false);
             line(8.5f, 10.5f, 11.5f, 10.5f);
+            break;
+        case kGlyphVolUp:
+        case kGlyphVolDown:  // a speaker with a + or -
+            poly({1.5f, 6, 4, 6, 7.5f, 3, 7.5f, 13, 4, 10, 1.5f, 10}, true);
+            line(10, 8, 15, 8);
+            if (icon == kGlyphVolUp) line(12.5f, 5.5f, 12.5f, 10.5f);
             break;
         case kGlyphFolder:
             poly({1.5f, 13, 1.5f, 3.5f, 6, 3.5f, 7.5f, 5.5f, 14.5f, 5.5f, 14.5f, 13}, true);
@@ -429,6 +437,8 @@ void ShellUi::DrawBars(HDC dc, const RECT& client) {
     side_btn(15, kGlyphKeyboard, L"Game controls: play with the keyboard", kUiControls);
     side_btn(16, kIconInstall, L"Install an app (.apk, .xapk) or copy a file into Android - or drop it on the window",
              kUiInstallApk);
+    side_btn(17, kGlyphVolUp, L"Volume up", kUiVolumeUp);
+    side_btn(18, kGlyphVolDown, L"Volume down", kUiVolumeDown);
     side_btn(11, kGlyphCamera, L"Save a screenshot", kUiScreenshot);
     side_btn(12, kGlyphConsole, L"Android console", kUiShowConsole);
     side_btn(13, kGlyphLogs, L"Collect logs into a zip", kUiCollectLogs);
@@ -554,7 +564,6 @@ void ShellUi::DrawSettings(HDC dc, const RECT& area) {
             choice(L"CPU cores (more than 1 is experimental)", std::to_wstring(edit_.cpus),
                    [this, c, step] { edit_.cpus = kCpus[step(c, std::size(kCpus), -1)]; },
                    [this, c, step] { edit_.cpus = kCpus[step(c, std::size(kCpus), 1)]; });
-            info(L"Graphics: software", L"Android draws everything on the CPU. GPU acceleration is not implemented yet.");
             break;
         }
         case 1: {
@@ -575,24 +584,37 @@ void ShellUi::DrawSettings(HDC dc, const RECT& area) {
             break;
         }
         case 2:
-            toggle(L"Internet access (built-in NAT)", edit_.network, [this] { edit_.network = !edit_.network; });
+            saved_page = false;
+            info(L"Renderer: software (CPU)",
+                 L"Android draws with SwiftShader/ANGLE on the CPU and shows frames through virtio-gpu.");
+            info(L"GPU acceleration", L"Not available yet, so there is no renderer or graphics-mode choice.");
             break;
         case 3:
+            toggle(L"Internet access (built-in NAT)", edit_.network, [this] { edit_.network = !edit_.network; });
+            break;
+        case 4:
+            saved_page = false;
+            info(L"F11", L"Full screen on / off");
+            info(L"Game controls", L"Keys set in the controls editor (keyboard button in the sidebar) tap, swipe and "
+                                   L"steer inside Android. Esc cancels a key being assigned.");
+            break;
+        case 5:
+            saved_page = false;
+            button(L"Aetheron folder (screenshots, logs, settings)", L"Open", kUiOpenFolder, row_h, ctl_w);
+            button(L"Install an app (.apk, .xapk) / copy a file", L"Choose file...", kUiInstallApk, row_h, ctl_w);
+            button(L"Erase all Android data", L"Factory reset...", kUiWipe, row_h, ctl_w);
+            break;
+        case 6:
+            toggle(L"Android Debug Bridge (adb connect 127.0.0.1:6520)", edit_.adb_bridge,
+                   [this] { edit_.adb_bridge = !edit_.adb_bridge; });
             toggle(L"Aetheron home screen", edit_.custom_launcher,
                    [this] { edit_.custom_launcher = !edit_.custom_launcher; });
             toggle(L"Run the clean-up script after boot", edit_.first_boot_setup,
                    [this] { edit_.first_boot_setup = !edit_.first_boot_setup; });
-            info(L"Clean-up script", L"config\\aetheron_setup.sh hides unwanted apps and applies the dark theme. "
-                                     L"It runs once, and again whenever the file changes.");
-            button(L"Erase all Android data", L"Factory reset...", kUiWipe, row_h, ctl_w);
-            break;
-        case 4:
-            saved_page = false;
+            button(L"ARM translation (ARM64 games, e.g. Free Fire)", L"Add from image...", kUiArmTranslation, row_h,
+                   ctl_w);
             button(L"Android console (serial)", L"Open", kUiShowConsole, row_h, ctl_w);
             button(L"Collect logs into a zip", L"Collect", kUiCollectLogs, row_h, ctl_w);
-            button(L"Aetheron folder", L"Open", kUiOpenFolder, row_h, ctl_w);
-            button(L"Install an app (.apk, .xapk) / copy a file", L"Choose file...", kUiInstallApk, row_h, ctl_w);
-            button(L"ARM translation (ARM64 games, e.g. Free Fire)", L"Add from image...", kUiArmTranslation, row_h, ctl_w);
             break;
         default:
             saved_page = false;

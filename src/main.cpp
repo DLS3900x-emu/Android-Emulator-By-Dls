@@ -1390,6 +1390,7 @@ bool SaveSettingsToIni(const UiSettings& u) {
         {"boot_splash", u.boot_splash ? "on" : "off"},
         {"first_boot_setup", u.first_boot_setup ? "on" : "off"},
         {"custom_launcher", u.custom_launcher ? "on" : "off"},
+        {"adb_bridge", u.adb_bridge ? "on" : "off"},
     };
     const std::wstring path = g.s.base_dir + L"\\aetheron.ini";
     std::string text;
@@ -1936,6 +1937,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case kUiFullscreen: ToggleFullscreen(); return 0;
                 case kUiInstallApk: PickAndInstall(hwnd); return 0;
                 case kUiArmTranslation: PickArmTranslationImage(hwnd); return 0;
+                case kUiVolumeUp: TapKey(115); return 0;    // KEY_VOLUMEUP
+                case kUiVolumeDown: TapKey(114); return 0;  // KEY_VOLUMEDOWN
                 case kUiScreenshot: SaveScreenshot(); return 0;
                 case kUiSettings: ToggleSettings(); return 0;
                 case kUiSaveSettings:
@@ -2059,6 +2062,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.pending.boot_splash = g.s.boot_splash;
     g.pending.first_boot_setup = g.s.first_boot_setup;
     g.pending.custom_launcher = g.s.custom_launcher;
+    g.pending.adb_bridge = g.s.adb_bridge;
     SetWindowPos(g.hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     ShowWindow(g.hwnd, SW_SHOW);
     g.console.Create(inst, [](const std::string& line) {
