@@ -21,6 +21,15 @@ pub trait BlockBackend: Send {
     fn flush(&mut self) -> bool;
 }
 
+/// Maps host memory straight into guest physical space (device memory the
+/// guest accesses directly, e.g. GPU host-visible blobs).
+pub trait GuestMapper: Send + Sync {
+    /// Maps `size` bytes at `host` to guest address `gpa`. `host`, `gpa` and
+    /// `size` must be 4 KiB aligned and `host` must stay valid until unmapped.
+    fn map(&self, host: *mut u8, gpa: u64, size: u64, writable: bool) -> bool;
+    fn unmap(&self, gpa: u64, size: u64);
+}
+
 /// A device that answers I/O-port accesses (`in`/`out` instructions).
 pub trait PortDevice: Send {
     /// `size` is 1, 2 or 4 bytes.
