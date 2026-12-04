@@ -30,9 +30,23 @@ public:
     }
     uint32_t gsi() const { return gsi_; }
 
+    // Optional 64-bit prefetchable BAR2 (BAR2+BAR3), e.g. virtio shared
+    // memory. 0 = absent; otherwise a power of two >= 4 KiB. Accesses that
+    // reach the device (parts not backed by mapped host memory) go to
+    // Bar2Read/Bar2Write.
+    virtual uint64_t Bar2Size() const { return 0; }
+    virtual uint64_t Bar2Read(uint64_t offset, uint8_t size) { return 0; }
+    virtual void Bar2Write(uint64_t offset, uint8_t size, uint64_t value) {}
+    // Called after the guest moved BAR2 or toggled memory decoding. Runs with
+    // the bus lock held, so it must not call back into the bus.
+    virtual void OnBar2Changed() {}
+
     uint32_t ConfigRead(uint32_t reg, uint8_t size);
     void ConfigWrite(uint32_t reg, uint8_t size, uint32_t value);
     uint32_t bar0_address() const;
+    uint64_t bar2_address() const;
+    // True while BAR2 holds a real address (not in the middle of BAR sizing).
+    bool bar2_valid() const { return Bar2Size() && !bar2_sizing_lo_ && !bar2_sizing_hi_ && bar2_address(); }
     bool memory_enabled() const { return config[4] & 0x02; }
 
 protected:
@@ -40,6 +54,7 @@ protected:
     IrqSink* irq_ = nullptr;
     uint32_t gsi_ = 0;
     bool bar0_sizing_ = false;
+    bool bar2_sizing_lo_ = false, bar2_sizing_hi_ = false;
 };
 
 class PciBus : public PortDevice, public MmioDevice {
@@ -59,6 +74,9 @@ public:
     // Default BAR placement inside the 32-bit MMIO hole.
     static constexpr uint64_t kMmioBase = 0xC0000000ULL;
     static constexpr uint64_t kMmioLimit = 0xFEC00000ULL;
+    // 64-bit BARs go far above guest RAM (256 GiB), still below a 39-bit
+    // physical address width.
+    static constexpr uint64_t kHighMmioBase = 0x4000000000ULL;
 
     explicit PciBus(IrqSink* irq) : irq_(irq) {}
 
@@ -87,6 +105,7 @@ private:
     uint8_t host_bridge_[256] = {};
     std::map<uint8_t, PciDevice*> devices_;
     uint64_t next_bar_ = kMmioBase;
+    uint64_t next_high_bar_ = kHighMmioBase;
     bool host_bridge_init_ = false;
 };
 

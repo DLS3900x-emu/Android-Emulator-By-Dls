@@ -18,6 +18,16 @@ public:
     virtual void MmioWrite(uint64_t offset, uint8_t size, uint64_t value) = 0;
 };
 
+// Maps host memory straight into guest physical address space (used for
+// device memory the guest accesses directly, e.g. GPU host-visible blobs).
+class GuestMapper {
+public:
+    virtual ~GuestMapper() = default;
+    // `host`, `gpa` and `size` must be 4 KiB aligned.
+    virtual bool MapHostMemory(void* host, uint64_t gpa, uint64_t size, bool writable) = 0;
+    virtual void UnmapHostMemory(uint64_t gpa, uint64_t size) = 0;
+};
+
 // An interrupt line into the IOAPIC (GSI number).
 class IrqSink {
 public:
