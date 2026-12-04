@@ -49,6 +49,8 @@ protected:
     virtual void WriteDeviceConfig(uint32_t offset, uint8_t size, uint32_t value) {}
     virtual void OnReset() {}
     virtual void OnDriverOk() {}
+    // Adds a virtio shared memory region capability (must be called from the constructor).
+    void AddSharedMemoryCap(uint8_t bar, uint8_t shm_id, uint64_t offset, uint64_t length);
 
     // Virtqueue helpers (mutex_ held).
     bool QueueReady(uint16_t q) const;
@@ -91,6 +93,7 @@ private:
     uint16_t config_msix_ = 0xFFFF;
     uint8_t status_ = 0;
     uint8_t isr_ = 0;
+    uint8_t next_cap_ = 0x40;
 };
 
 }  // namespace Aetheron

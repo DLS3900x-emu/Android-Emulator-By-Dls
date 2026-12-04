@@ -12,7 +12,19 @@ uint32_t PciDevice::bar0_address() const {
     return v & ~0xFu;
 }
 
+uint64_t PciDevice::bar2_address() const {
+    uint64_t v;
+    std::memcpy(&v, config + 0x18, 8);
+    return v & ~0xFull;
+}
+
 uint32_t PciDevice::ConfigRead(uint32_t reg, uint8_t size) {
+    const uint32_t width_mask = size == 4 ? 0xFFFFFFFFu : (1u << (size * 8)) - 1;
+    if (Bar2Size() && reg >= 0x18 && reg < 0x20 && (reg < 0x1C ? bar2_sizing_lo_ : bar2_sizing_hi_)) {
+        const uint64_t mask = ~(Bar2Size() - 1) | 0xC;  // memory, 64-bit, prefetchable
+        const uint32_t half = reg < 0x1C ? uint32_t(mask) : uint32_t(mask >> 32);
+        return (half >> ((reg & 3) * 8)) & width_mask;
+    }
     if (reg >= 0x10 && reg < 0x14 && bar0_sizing_) {
         uint32_t mask = ~(Bar0Size() - 1);  // memory, 32-bit, non-prefetchable
         return (mask >> ((reg - 0x10) * 8)) & (size == 4 ? 0xFFFFFFFFu : (1u << (size * 8)) - 1);
@@ -34,12 +46,33 @@ void PciDevice::ConfigWrite(uint32_t reg, uint8_t size, uint32_t value) {
         }
         return;
     }
+    if (Bar2Size() && (reg == 0x18 || reg == 0x1C) && size == 4) {
+        const bool lo = reg == 0x18;
+        bool& sizing = lo ? bar2_sizing_lo_ : bar2_sizing_hi_;
+        if (value == 0xFFFFFFFF) {
+            sizing = true;
+        } else {
+            sizing = false;
+            uint64_t addr = bar2_address();
+            if (lo)
+                addr = (addr & ~0xFFFFFFFFull) | (value & ~0xFu);
+            else
+                addr = (addr & 0xFFFFFFFFull) | (uint64_t(value) << 32);
+            addr &= ~(Bar2Size() - 1);
+            addr |= 0xC;
+            std::memcpy(config + 0x18, &addr, 8);
+        }
+        OnBar2Changed();
+        return;
+    }
     if (reg >= 0x14 && reg < 0x28) return;  // unimplemented BARs read as 0
     if (reg == 0x30) return;               // no expansion ROM
     if (reg == 0x04) {
         // command: I/O, memory, bus master, INTx disable are writable
         uint16_t cmd = uint16_t(value) & 0x0407;
+        const bool decode_changed = ((config[4] ^ cmd) & 0x02) != 0;
         std::memcpy(config + 4, &cmd, 2);
+        if (decode_changed && Bar2Size()) OnBar2Changed();
         if (size == 4) {
             // status: write-1-to-clear bits; we never set error bits
         }
@@ -77,6 +110,14 @@ void PciBus::AddDevice(uint8_t slot, PciDevice* dev, uint32_t gsi) {
     devices_[slot] = dev;
     Log("PCI: 00:%02x.0 vendor %02x%02x device %02x%02x BAR0=0x%08x size 0x%x INTA->GSI %u", slot,
         dev->config[1], dev->config[0], dev->config[3], dev->config[2], addr, size, gsi);
+    if (const uint64_t size2 = dev->Bar2Size()) {
+        next_high_bar_ = (next_high_bar_ + size2 - 1) & ~(size2 - 1);
+        const uint64_t addr2 = next_high_bar_ | 0xC;
+        std::memcpy(dev->config + 0x18, &addr2, 8);
+        next_high_bar_ += size2;
+        Log("PCI: 00:%02x.0 BAR2 (64-bit, prefetchable)=0x%llx size %llu MiB", slot,
+            (unsigned long long)(addr2 & ~0xFull), (unsigned long long)(size2 >> 20));
+    }
 }
 
 void PciBus::SetDeviceIntx(uint8_t slot, uint32_t gsi, bool level) {
@@ -145,6 +186,14 @@ bool PciBus::HandleMmio(uint64_t gpa, bool write, uint8_t size, uint64_t* value)
                 target = d;
                 offset = gpa - base;
                 break;
+            }
+            const uint64_t base2 = d->bar2_valid() ? d->bar2_address() : 0;
+            if (base2 && d->memory_enabled() && gpa >= base2 && gpa - base2 < d->Bar2Size()) {
+                if (write)
+                    d->Bar2Write(gpa - base2, size, *value);
+                else
+                    *value = d->Bar2Read(gpa - base2, size);
+                return true;
             }
         }
     }

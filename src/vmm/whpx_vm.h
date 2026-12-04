@@ -21,7 +21,7 @@
 
 namespace Aetheron {
 
-class WhpxVm {
+class WhpxVm : public GuestMapper {
 public:
     ~WhpxVm();
 
@@ -44,6 +44,10 @@ public:
     // running on a vCPU thread, e.g. a guest-initiated reset).
     void RequestStop(const std::string& reason);
     bool running() const { return running_; }
+
+    // GuestMapper: device memory mapped straight into the guest (no exits).
+    bool MapHostMemory(void* host, uint64_t gpa, uint64_t size, bool writable) override;
+    void UnmapHostMemory(uint64_t gpa, uint64_t size) override;
 
 private:
     struct VpContext {
