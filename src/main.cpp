@@ -7,6 +7,7 @@
 //   trace.log    - host-side VMM diagnostics
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
 #include <windowsx.h>
 
@@ -40,6 +41,7 @@
 #include "devices/virtio_vsock.h"
 #include "disk/composite_disk.h"
 #include "disk/disk_config.h"
+#include "gpu/gfxstream_renderer.h"
 #include "host/adb_client.h"
 #include "host/android_image.h"
 #include "host/oemlock.h"
@@ -107,6 +109,10 @@ struct Settings {
     bool first_boot_setup = true;
     bool custom_launcher = true;
     bool adb_bridge = false;
+    // Graphics: 0 = software (CPU), 1 = OpenGL, 2 = DirectX, 3 = Vulkan.
+    uint32_t gpu_renderer = 0;
+    // Android Emulator folder holding the renderer (lib64\\libgfxstream_backend.dll).
+    std::wstring gpu_dir;
     std::wstring setup_script = L"config\\aetheron_setup.sh";
     std::string cmdline_extra = "console=ttyS0,115200 earlycon=uart8250,io,0x3f8,115200 8250.nr_uarts=1";
 };
@@ -129,6 +135,10 @@ struct App {
     std::unique_ptr<VsockTcpBridge> adb_bridge;
     std::atomic<bool> adb_busy{false};
     std::unique_ptr<OemLockResponder> oemlock;
+    std::unique_ptr<GfxstreamRenderer> gpu_renderer;  // null: software rendering
+    std::atomic<VirtioGpu*> gpu{nullptr};
+    std::string gpu_status = "software (CPU)";
+    std::mutex gpu_status_mutex;
     std::unique_ptr<PortDevice> reset_ports;
     std::thread shutdown_thread;
     std::atomic<bool> shutting_down{false};
@@ -216,6 +226,24 @@ std::wstring FindBaseDir() {
     return dir;
 }
 
+const char* const kGpuRendererNames[] = {"software", "opengl", "directx", "vulkan"};
+
+uint32_t GpuRendererFromName(const std::string& v) {
+    for (uint32_t i = 0; i < 4; ++i)
+        if (_stricmp(v.c_str(), kGpuRendererNames[i]) == 0) return i;
+    return 0;
+}
+
+// The Android SDK's emulator folder, if installed in the usual place.
+std::wstring DefaultGpuDir() {
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (!n || n >= MAX_PATH) return L"";
+    const std::wstring dir = std::wstring(buf) + L"\\Android\\Sdk\\emulator";
+    return GetFileAttributesW((dir + L"\\lib64\\libgfxstream_backend.dll").c_str()) != INVALID_FILE_ATTRIBUTES ? dir
+                                                                                                             : L"";
+}
+
 void LoadSettings() {
     g.s.base_dir = FindBaseDir();
     std::string ini;
@@ -244,11 +272,15 @@ void LoadSettings() {
         else if (k == "custom_launcher") g.s.custom_launcher = (v == "on" || v == "1" || v == "true");
         else if (k == "setup_script") g.s.setup_script = Widen(v);
         else if (k == "adb_bridge") g.s.adb_bridge = (v == "on" || v == "1" || v == "true");
+        else if (k == "gpu_renderer") g.s.gpu_renderer = GpuRendererFromName(v);
+        else if (k == "gpu_dir") g.s.gpu_dir = Widen(v);
     }
     g.s.images_dir = Resolve(g.s.base_dir, g.s.images_dir);
     g.s.disk_config = Resolve(g.s.base_dir, g.s.disk_config);
     g.s.bootconfig_file = Resolve(g.s.base_dir, g.s.bootconfig_file);
     g.s.setup_script = Resolve(g.s.base_dir, g.s.setup_script);
+    g.s.gpu_dir = g.s.gpu_dir.empty() ? DefaultGpuDir() : Resolve(g.s.base_dir, g.s.gpu_dir);
+    if (g.s.gpu_renderer > 3) g.s.gpu_renderer = 0;
     g.s.cache_dir = g.s.cache_dir.empty() ? g.s.images_dir + L"\\aetheron_cache" : Resolve(g.s.base_dir, g.s.cache_dir);
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -394,6 +426,58 @@ void WipeIfRequested() {
     DeleteFileW(marker.c_str());
 }
 
+void SetGpuStatus(const std::string& s) {
+    std::lock_guard<std::mutex> lock(g.gpu_status_mutex);
+    g.gpu_status = s;
+}
+
+// Starts the GPU renderer picked on the Graphics settings page. On failure
+// Android still starts, with software rendering, and the reason is shown.
+void StartGpuRenderer() {
+    g.gpu_renderer.reset();
+    SetGpuStatus("software (CPU)");
+    if (g.s.gpu_renderer == 0) return;
+    const GpuBackend backend = g.s.gpu_renderer == 1   ? GpuBackend::kOpenGL
+                               : g.s.gpu_renderer == 2 ? GpuBackend::kDirectX
+                                                       : GpuBackend::kVulkan;
+    std::string err;
+    auto r = std::make_unique<GfxstreamRenderer>();
+    if (g.s.gpu_dir.empty()) {
+        err = "renderer files not found: choose the Android Emulator folder in Settings > Graphics";
+    } else if (r->Load(g.s.gpu_dir, backend, &err) &&
+               r->Init(g.s.width, g.s.height,
+                       [](uint32_t ctx, uint8_t ring, bool per_ring, uint64_t id) {
+                           if (VirtioGpu* gpu = g.gpu.load()) gpu->SignalFence(ctx, ring, per_ring, id);
+                       },
+                       &err)) {
+        g.gpu_renderer = std::move(r);
+        SetGpuStatus(std::string(GpuBackendName(backend)) + " on the PC's GPU");
+        Log("gpu: hardware rendering with %s", GpuBackendName(backend));
+        return;
+    }
+    Log("gpu: %s - using software rendering", err.c_str());
+    SetGpuStatus("software (CPU) - " + err);
+    SetStatus("GPU renderer unavailable, using software rendering: " + err);
+}
+
+// Android's graphics drivers for gfxstream (as Cuttlefish's --gpu_mode=gfxstream):
+// GLES and Vulkan go to the host instead of SwiftShader/ANGLE inside Android.
+void UseGpuDrivers(std::vector<std::pair<std::string, std::string>>* bc) {
+    for (auto it = bc->begin(); it != bc->end();)
+        it = it->first == "androidboot.hardware.hwcomposer.mode" || it->first == "androidboot.hardware.angle"
+                 ? bc->erase(it)
+                 : it + 1;
+    ParseBootconfig(
+        "androidboot.hardware.gralloc = minigbm\n"
+        "androidboot.hardware.hwcomposer = ranchu\n"
+        "androidboot.vendor.apex.com.android.hardware.graphics.composer = com.android.hardware.graphics.composer.ranchu\n"
+        "androidboot.hardware.egl = emulation\n"
+        "androidboot.hardware.vulkan = ranchu\n"
+        "androidboot.hardware.gltransport = virtio-gpu-asg\n"
+        "androidboot.opengles.version = 196609\n",
+        bc);
+}
+
 // Sets androidboot.fstab_suffix like Cuttlefish's launcher, unless configured.
 void AddFstabSuffix(const AndroidBootFiles& boot, const std::vector<PartitionSpec>& parts,
                     std::vector<std::pair<std::string, std::string>>* bc) {
@@ -465,6 +549,7 @@ bool SetupAndStart() {
     }
 
     // 3. Bootconfig: vendor_boot's section, plus values the launcher provides.
+    StartGpuRenderer();
     std::vector<std::pair<std::string, std::string>> bc;
     ParseBootconfig(boot.vendor_bootconfig, &bc);
     char bootdev[64];
@@ -480,6 +565,7 @@ bool SetupAndStart() {
     // The density from aetheron.ini (settings page) wins over the bootconfig file.
     ParseBootconfig("androidboot.lcd_density = " + std::to_string(g.s.dpi) + "\n", &bc);
     AddFstabSuffix(boot, parts, &bc);
+    if (g.gpu_renderer) UseGpuDrivers(&bc);
     std::string bootconfig;
     for (auto& e : bc) bootconfig += e.first + " = " + e.second + "\n";
     Log("bootconfig (%zu entries):\n%s", bc.size(), bootconfig.c_str());
@@ -554,7 +640,11 @@ bool SetupAndStart() {
         }
         add(SlotForHvc(i), con);
     }
-    add(kSlotGpu, new VirtioGpu(&g.mem, &g.scanout, g.s.width, g.s.height));
+    {
+        auto* gpu = new VirtioGpu(&g.mem, &g.scanout, g.s.width, g.s.height, g.gpu_renderer.get(), &g.vm);
+        g.gpu = gpu;
+        add(kSlotGpu, gpu);
+    }
     g.touch = new VirtioInput(&g.mem, VirtioInput::Kind::Touchscreen, g.s.width, g.s.height);
     add(kSlotTouch, g.touch);
     g.keyboard = new VirtioInput(&g.mem, VirtioInput::Kind::Keyboard, 0, 0);
@@ -1391,6 +1481,8 @@ bool SaveSettingsToIni(const UiSettings& u) {
         {"first_boot_setup", u.first_boot_setup ? "on" : "off"},
         {"custom_launcher", u.custom_launcher ? "on" : "off"},
         {"adb_bridge", u.adb_bridge ? "on" : "off"},
+        {"gpu_renderer", kGpuRendererNames[u.gpu_renderer < 4 ? u.gpu_renderer : 0]},
+        {"gpu_dir", Narrow(u.gpu_dir)},
     };
     const std::wstring path = g.s.base_dir + L"\\aetheron.ini";
     std::string text;
@@ -1660,11 +1752,30 @@ void ToggleControlsPopup() {
     g.controls_popup.Show(p.x, p.y);
 }
 
+// Lets the user point at the Android Emulator folder that holds the GPU renderer.
+void PickGpuDir(HWND hwnd) {
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = hwnd;
+    bi.lpszTitle = L"Choose the Android Emulator folder (it contains lib64\\libgfxstream_backend.dll)";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH] = L"";
+    const bool ok = SHGetPathFromIDListW(pidl, path);
+    CoTaskMemFree(pidl);
+    if (ok) g.ui.SetGpuDir(path);
+}
+
 // Opens or closes the settings page; the Android screen is hidden meanwhile.
 void ToggleSettings() {
     if (g.editor) SetEditor(false);
     if (g.ui.settings_open()) g.ui.CloseSettings();
-    else g.ui.OpenSettings(g.pending);
+    else {
+        UiSettings shown = g.pending;
+        std::lock_guard<std::mutex> lock(g.gpu_status_mutex);
+        shown.gpu_status = Widen(g.gpu_status);
+        g.ui.OpenSettings(shown);
+    }
     ShowWindow(g.view, g.ui.settings_open() ? SW_HIDE : SW_SHOW);
 }
 
@@ -1939,6 +2050,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case kUiArmTranslation: PickArmTranslationImage(hwnd); return 0;
                 case kUiVolumeUp: TapKey(115); return 0;    // KEY_VOLUMEUP
                 case kUiVolumeDown: TapKey(114); return 0;  // KEY_VOLUMEDOWN
+                case kUiPickGpuDir: PickGpuDir(hwnd); return 0;
                 case kUiScreenshot: SaveScreenshot(); return 0;
                 case kUiSettings: ToggleSettings(); return 0;
                 case kUiSaveSettings:
@@ -2063,6 +2175,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g.pending.first_boot_setup = g.s.first_boot_setup;
     g.pending.custom_launcher = g.s.custom_launcher;
     g.pending.adb_bridge = g.s.adb_bridge;
+    g.pending.gpu_renderer = g.s.gpu_renderer;
+    g.pending.gpu_dir = g.s.gpu_dir;
     SetWindowPos(g.hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     ShowWindow(g.hwnd, SW_SHOW);
     g.console.Create(inst, [](const std::string& line) {

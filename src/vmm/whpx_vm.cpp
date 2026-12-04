@@ -38,6 +38,31 @@ bool WhpxVm::IsAvailable(std::string* why) {
     return true;
 }
 
+bool WhpxVm::MapHostMemory(void* host, uint64_t gpa, uint64_t size, bool writable) {
+    if (!partition_ || !size || ((uintptr_t(host) | gpa | size) & 0xFFF)) {
+        Log("whpx: refusing to map %p at 0x%llx (+0x%llx): not page aligned", host, (unsigned long long)gpa,
+            (unsigned long long)size);
+        return false;
+    }
+    WHV_MAP_GPA_RANGE_FLAGS flags = WHvMapGpaRangeFlagRead;
+    if (writable) flags = WHV_MAP_GPA_RANGE_FLAGS(flags | WHvMapGpaRangeFlagWrite);
+    const HRESULT r = WHvMapGpaRange(partition_, host, gpa, size, flags);
+    if (FAILED(r)) {
+        Log("whpx: WHvMapGpaRange(device memory %p -> 0x%llx, %llu KiB) failed %s", host, (unsigned long long)gpa,
+            (unsigned long long)(size >> 10), Hex(r).c_str());
+        return false;
+    }
+    return true;
+}
+
+void WhpxVm::UnmapHostMemory(uint64_t gpa, uint64_t size) {
+    if (!partition_ || !size) return;
+    const HRESULT r = WHvUnmapGpaRange(partition_, gpa, size);
+    if (FAILED(r))
+        Log("whpx: WHvUnmapGpaRange(0x%llx, %llu KiB) failed %s", (unsigned long long)gpa,
+            (unsigned long long)(size >> 10), Hex(r).c_str());
+}
+
 bool WhpxVm::Create(uint32_t cpu_count, GuestMemory* mem) {
     mem_ = mem;
     cpu_count_ = cpu_count;

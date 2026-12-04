@@ -583,12 +583,24 @@ void ShellUi::DrawSettings(HDC dc, const RECT& area) {
             info(L"Tip", L"A lower resolution is faster, because Android draws every pixel on the CPU.");
             break;
         }
-        case 2:
-            saved_page = false;
-            info(L"Renderer: software (CPU)",
-                 L"Android draws with SwiftShader/ANGLE on the CPU and shows frames through virtio-gpu.");
-            info(L"GPU acceleration", L"Not available yet, so there is no renderer or graphics-mode choice.");
+        case 2: {
+            static const wchar_t* const kRenderers[] = {L"Software (CPU)", L"OpenGL", L"DirectX", L"Vulkan"};
+            const size_t gi = edit_.gpu_renderer < 4 ? edit_.gpu_renderer : 0;
+            choice(L"Graphics renderer", kRenderers[gi],
+                   [this, gi, step] { edit_.gpu_renderer = uint32_t(step(gi, 4, -1)); },
+                   [this, gi, step] { edit_.gpu_renderer = uint32_t(step(gi, 4, 1)); });
+            const bool found = !edit_.gpu_dir.empty() &&
+                               (GetFileAttributesW((edit_.gpu_dir + L"\\lib64\\libgfxstream_backend.dll").c_str()) !=
+                                    INVALID_FILE_ATTRIBUTES ||
+                                GetFileAttributesW((edit_.gpu_dir + L"\\libgfxstream_backend.dll").c_str()) !=
+                                    INVALID_FILE_ATTRIBUTES);
+            button(L"Renderer files (Android Emulator folder)", L"Choose folder...", kUiPickGpuDir, row_h, ctl_w);
+            info(found ? L"Renderer files found" : L"Renderer files not found",
+                 edit_.gpu_dir.empty() ? L"Install the Android Emulator (Android Studio SDK Manager) or choose its folder."
+                                       : edit_.gpu_dir);
+            info(L"Running now", edit_.gpu_status.empty() ? L"software (CPU)" : edit_.gpu_status);
             break;
+        }
         case 3:
             toggle(L"Internet access (built-in NAT)", edit_.network, [this] { edit_.network = !edit_.network; });
             break;

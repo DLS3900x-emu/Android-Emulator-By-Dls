@@ -41,6 +41,7 @@ enum UiCmd : UINT {
     kUiArmTranslation,  // add the ARM translator from a Google emulator image
     kUiVolumeUp,
     kUiVolumeDown,
+    kUiPickGpuDir,  // choose the Android Emulator folder (GPU renderer files)
 };
 
 // What can be dragged out of the controls editor.
@@ -52,10 +53,14 @@ struct UiSettings {
     uint32_t cpus = 1;
     uint32_t width = 1280, height = 720, dpi = 160;
     bool network = true, boot_splash = true, first_boot_setup = true, custom_launcher = true, adb_bridge = false;
+    uint32_t gpu_renderer = 0;  // 0 software, 1 OpenGL, 2 DirectX, 3 Vulkan
+    std::wstring gpu_dir;       // Android Emulator folder with the renderer
+    std::wstring gpu_status;    // what is running now (shown, not saved)
     bool operator==(const UiSettings& o) const {
         return ram_mb == o.ram_mb && cpus == o.cpus && width == o.width && height == o.height && dpi == o.dpi &&
                network == o.network && boot_splash == o.boot_splash && first_boot_setup == o.first_boot_setup &&
-               custom_launcher == o.custom_launcher && adb_bridge == o.adb_bridge;
+               custom_launcher == o.custom_launcher && adb_bridge == o.adb_bridge &&
+               gpu_renderer == o.gpu_renderer && gpu_dir == o.gpu_dir;
     }
 };
 
@@ -90,6 +95,7 @@ public:
     bool settings_open() const { return settings_open_; }
     const UiSettings& settings() const { return edit_; }
     void MarkSaved() { saved_ = edit_; Redraw(); }
+    void SetGpuDir(const std::wstring& dir) { edit_.gpu_dir = dir; Redraw(); }
 
 private:
     struct Hot {
