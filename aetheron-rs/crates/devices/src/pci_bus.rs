@@ -2,7 +2,7 @@
 //! decoding and wired-OR INTx. Each device's INTA# is wired to a GSI; the MP
 //! table tells the guest the same routing.
 
-use aetheron_core::pci::{bar0_base, memory_enabled, PCI_MMIO_BASE, PCI_MMIO_LIMIT};
+use aetheron_core::pci::{bar0_base, bar2_base, bar2_base_valid, memory_enabled, PCI_MMIO_BASE, PCI_MMIO_LIMIT};
 use aetheron_core::{trace, trace_once, IrqSink, PciDevice, PortDevice};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -48,11 +48,15 @@ pub struct PciBus {
     host_bridge: [u8; 256],
     devices: BTreeMap<u8, SharedDevice>,
     next_bar: u64,
+    next_high_bar: u64,
 }
 
 fn lock_dev(d: &SharedDevice) -> MutexGuard<'_, Box<dyn PciDevice>> {
     d.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// BAR2 (64-bit prefetchable) addresses are assigned upwards from here, above any RAM.
+pub const HIGH_BAR_BASE: u64 = 0x40_0000_0000;
 
 impl PciBus {
     pub const MMIO_BASE: u64 = PCI_MMIO_BASE;
@@ -71,6 +75,7 @@ impl PciBus {
             host_bridge: hb,
             devices: BTreeMap::new(),
             next_bar: PCI_MMIO_BASE,
+            next_high_bar: HIGH_BAR_BASE,
         }
     }
 
@@ -104,6 +109,13 @@ impl PciBus {
             size,
             gsi
         );
+        let size2 = dev.bar2_size();
+        if size2 != 0 {
+            let base2 = (self.next_high_bar + size2 - 1) & !(size2 - 1);
+            self.next_high_bar = base2 + size2;
+            dev.config_mut()[0x18..0x20].copy_from_slice(&(base2 | 0xC).to_le_bytes());
+            trace!("PCI: 00:{:02x}.0 BAR2 (64-bit, prefetchable)=0x{:x} size {} MiB", slot, base2, size2 >> 20);
+        }
         self.devices.insert(slot, Arc::new(Mutex::new(dev)));
         true
     }
@@ -174,20 +186,32 @@ impl PciBus {
         }
     }
 
-    /// MMIO in [`MMIO_BASE`, `MMIO_LIMIT`): dispatched to whichever BAR0
-    /// decodes `gpa` (memory decoding must be enabled). Returns false if no
+    /// MMIO dispatched to whichever BAR0 (in [`MMIO_BASE`, `MMIO_LIMIT`)) or
+    /// BAR2 (from [`HIGH_BAR_BASE`]) decodes `gpa` (memory decoding must be enabled). Returns false if no
     /// BAR claims the address.
     pub fn handle_mmio(&self, gpa: u64, write: bool, size: u8, value: &mut u64) -> bool {
         for d in self.devices.values() {
             let mut g = lock_dev(d);
             let base = bar0_base(g.config());
             let end = base + g.bar0_size() as u64;
-            if base != 0 && memory_enabled(g.config()) && gpa >= base && gpa < end {
+            let enabled = memory_enabled(g.config());
+            if base != 0 && enabled && gpa >= base && gpa < end {
                 let off = gpa - base;
                 if write {
                     g.bar_write(off, size, *value);
                 } else {
                     *value = g.bar_read(off, size);
+                }
+                return true;
+            }
+            let size2 = g.bar2_size();
+            let base2 = bar2_base(g.config());
+            if size2 != 0 && enabled && bar2_base_valid(base2, size2) && gpa >= base2 && gpa - base2 < size2 {
+                let off = gpa - base2;
+                if write {
+                    g.bar2_write(off, size, *value);
+                } else {
+                    *value = g.bar2_read(off, size);
                 }
                 return true;
             }
