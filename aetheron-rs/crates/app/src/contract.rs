@@ -31,12 +31,55 @@ pub struct Settings {
     pub first_boot_setup: bool,
     pub custom_launcher: bool,
     pub adb_bridge: bool,
+    /// Graphics renderer (`gpu_renderer` in aetheron.ini).
+    pub gpu_renderer: GpuRenderer,
+    /// Android Emulator folder with lib64\\libgfxstream_backend.dll; empty = not found.
+    pub gpu_dir: PathBuf,
     pub cmdline_extra: String,
+}
+
+/// Graphics renderer for Android's OpenGL ES / Vulkan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuRenderer {
+    /// SwiftShader inside Android (CPU).
+    #[default]
+    Software,
+    /// gfxstream's GLES translator on the PC's desktop OpenGL driver.
+    OpenGl,
+    /// gfxstream with ANGLE on Direct3D 11.
+    DirectX,
+    /// gfxstream with ANGLE on Vulkan.
+    Vulkan,
+}
+
+impl GpuRenderer {
+    pub const ALL: [GpuRenderer; 4] = [Self::Software, Self::OpenGl, Self::DirectX, Self::Vulkan];
+    /// Value in aetheron.ini.
+    pub fn ini_name(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::OpenGl => "opengl",
+            Self::DirectX => "directx",
+            Self::Vulkan => "vulkan",
+        }
+    }
+    pub fn from_ini(v: &str) -> Self {
+        Self::ALL.into_iter().find(|r| r.ini_name().eq_ignore_ascii_case(v.trim())).unwrap_or_default()
+    }
+    /// Label on the settings page.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Software => "Software (CPU)",
+            Self::OpenGl => "OpenGL",
+            Self::DirectX => "DirectX",
+            Self::Vulkan => "Vulkan",
+        }
+    }
 }
 
 /// The subset of settings the settings page can change; saved to `aetheron.ini`
 /// and applied on the next start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditableSettings {
     pub ram_mb: u64,
     pub cpus: u32,
@@ -47,6 +90,9 @@ pub struct EditableSettings {
     pub boot_splash: bool,
     pub first_boot_setup: bool,
     pub custom_launcher: bool,
+    pub adb_bridge: bool,
+    pub gpu_renderer: GpuRenderer,
+    pub gpu_dir: PathBuf,
 }
 
 impl From<&Settings> for EditableSettings {
@@ -61,6 +107,9 @@ impl From<&Settings> for EditableSettings {
             boot_splash: s.boot_splash,
             first_boot_setup: s.first_boot_setup,
             custom_launcher: s.custom_launcher,
+            adb_bridge: s.adb_bridge,
+            gpu_renderer: s.gpu_renderer,
+            gpu_dir: s.gpu_dir.clone(),
         }
     }
 }
@@ -185,6 +234,11 @@ pub enum UiEvent {
     /// The user wants to close: the machine shuts Android down, then replies
     /// with `MachineEvent::Exit`.
     CloseRequested,
+    /// Sidebar volume buttons.
+    VolumeUp,
+    VolumeDown,
+    /// Add Google's ARM64 translator from a Google x86_64 emulator image (.zip or system.img).
+    InstallArmTranslation(PathBuf),
     /// Close immediately (second close while shutting down).
     CloseNow,
 }
@@ -201,6 +255,8 @@ pub enum MachineEvent {
     ScreenSize { width: u32, height: u32 },
     /// Show a modal message (title, text, is_error).
     Message { title: String, text: String, error: bool },
+    /// Which renderer is actually running (shown on the Graphics settings page).
+    GpuStatus(String),
     /// Ask the user to confirm a factory reset; the UI answers with
     /// `UiEvent::FactoryResetRequested` again only if confirmed... (see ui).
     ConfirmWipe,
