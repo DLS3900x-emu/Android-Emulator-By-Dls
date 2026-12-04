@@ -2,6 +2,8 @@
 //! and app-bundle installation.
 
 pub mod adb_client;
+pub mod android_image;
+pub mod arm_translation;
 pub mod bundle;
 pub mod keymapper;
 pub mod oemlock;
