@@ -35,6 +35,28 @@ VirtioPciDevice::VirtioPciDevice(GuestMemory* mem, uint16_t virtio_id, uint32_t 
     AddCapability(ptr, kCapNotify, kNotifyOff, 0x1000, kNotifyMultiplier);
     AddCapability(ptr, kCapIsr, kIsrOff, 0x4, 0);
     AddCapability(ptr, kCapDevice, kDeviceOff, 0x1000, 0);
+    next_cap_ = ptr;
+}
+
+void VirtioPciDevice::AddSharedMemoryCap(uint8_t bar, uint8_t shm_id, uint64_t offset, uint64_t length) {
+    // struct virtio_pci_cap64 (virtio 1.2, 4.1.4.7): cfg_type 8 = shared memory.
+    uint8_t* c = config + next_cap_;
+    std::memset(c, 0, 24);
+    c[0] = 0x09;
+    c[2] = 24;
+    c[3] = 8;
+    c[4] = bar;
+    c[5] = shm_id;
+    const uint32_t off_lo = uint32_t(offset), len_lo = uint32_t(length);
+    const uint32_t off_hi = uint32_t(offset >> 32), len_hi = uint32_t(length >> 32);
+    std::memcpy(c + 8, &off_lo, 4);
+    std::memcpy(c + 12, &len_lo, 4);
+    std::memcpy(c + 16, &off_hi, 4);
+    std::memcpy(c + 20, &len_hi, 4);
+    uint8_t p = 0x40;
+    while (config[p + 1]) p = config[p + 1];
+    config[p + 1] = next_cap_;
+    next_cap_ = uint8_t(next_cap_ + 24);
 }
 
 void VirtioPciDevice::AddCapability(uint8_t& ptr, uint8_t type, uint32_t offset, uint32_t length, uint32_t extra) {
