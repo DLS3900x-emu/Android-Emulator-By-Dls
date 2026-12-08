@@ -1,10 +1,14 @@
-//! virtio-gpu 2D device (virtio spec 5.7), one scanout. Pixels flushed by the
-//! guest are converted to BGRA and handed to the host display through a
-//! shared [`ScanoutBuffer`].
+//! virtio-gpu device (virtio spec 5.7), one scanout. The 2D path converts
+//! guest pixels to BGRA. With a [`Renderer3d`], OpenGL ES and Vulkan commands
+//! run on the host GPU, including contexts, blobs and asynchronous fences.
+
+mod gpu3d;
+
+pub use gpu3d::{Box3d, GpuFenceSink, HostBuffer, Renderer3d, ResourceCreate3d, HOST_VISIBLE_SIZE};
 
 use crate::virtio_pci::{Transport, VirtioDevice, VirtioPci, VirtqChain};
-use aetheron_core::{le, trace_once, GuestMemory};
-use std::collections::HashMap;
+use aetheron_core::{le, trace_once, GuestMapper, GuestMemory};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -26,6 +30,10 @@ const RESP_ERR_INVALID_SCANOUT: u32 = 0x1202;
 const RESP_ERR_INVALID_RESOURCE: u32 = 0x1203;
 const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 const FLAG_FENCE: u32 = 1;
+const FLAG_RING_IDX: u32 = 2;
+const FEATURE_VIRGL: u64 = 1 << 0;
+const FEATURE_RESOURCE_BLOB: u64 = 1 << 3;
+const FEATURE_CONTEXT_INIT: u64 = 1 << 4;
 const MAX_DIMENSION: u32 = 16384;
 
 /// Host-side copy of the guest's visible scanout, read by the renderer.
@@ -73,29 +81,66 @@ fn format_offsets(fmt: u32) -> Option<(usize, usize, usize)> {
 
 #[derive(Default)]
 struct Resource {
+    is_3d: bool,
+    blob: bool,
+    blob_mem: u32,
     format: u32,
     width: u32,
     height: u32,
+    stride: u32,
+    offset: u32,
     pixels: Vec<u8>, // width*height*4, guest format
     backing: Vec<(u64, u32)>,
+    iov: Vec<HostBuffer>,
+    map_hva: *mut u8,
+    map_size: u64,
+    map_offset: u64,
+    mapped: bool,
 }
 
 pub struct GpuDev {
+    mem: Arc<dyn GuestMemory>,
     scanout: SharedScanout,
     width: u32,
     height: u32,
     resources: HashMap<u32, Resource>,
     scanout_resource: u32,
     scan: (u32, u32, u32, u32), // visible rectangle x, y, w, h of that resource
+    renderer: Option<Arc<dyn Renderer3d>>,
+    mapper: Option<Arc<dyn GuestMapper>>,
+    contexts: HashMap<u32, bool>,
+    mapped_base: u64,
+    pending: VecDeque<gpu3d::PendingFence>,
+    fence_state: Arc<gpu3d::FenceState>,
 }
 
 pub type VirtioGpu = VirtioPci<GpuDev>;
 
 impl VirtioPci<GpuDev> {
     pub fn new_gpu(mem: Arc<dyn GuestMemory>, scanout: SharedScanout, width: u32, height: u32) -> VirtioGpu {
-        let mut t = Transport::new(mem, 16, 0x038000, 2, 256, 16);
+        let mut t = Transport::new(mem.clone(), 16, 0x038000, 2, 256, 16);
         le::put_u32(&mut t.device_config, 8, 1); // num_scanouts
-        VirtioPci::new(t, GpuDev { scanout, width, height, resources: HashMap::new(), scanout_resource: 0, scan: (0, 0, 0, 0) })
+        VirtioPci::new(t, GpuDev::new_2d(mem, scanout, width, height))
+    }
+}
+
+impl GpuDev {
+    fn new_2d(mem: Arc<dyn GuestMemory>, scanout: SharedScanout, width: u32, height: u32) -> Self {
+        Self {
+            mem,
+            scanout,
+            width,
+            height,
+            resources: HashMap::new(),
+            scanout_resource: 0,
+            scan: (0, 0, 0, 0),
+            renderer: None,
+            mapper: None,
+            contexts: HashMap::new(),
+            mapped_base: 0,
+            pending: VecDeque::new(),
+            fence_state: Arc::new(gpu3d::FenceState::new()),
+        }
     }
 }
 
@@ -122,6 +167,10 @@ fn copy_from_backing(mem: &dyn GuestMemory, backing: &[(u64, u32)], mut offset: 
 
 impl GpuDev {
     fn flush_to_scanout(&mut self, res_id: u32, x: u32, y: u32, w: u32, h: u32) {
+        let needs_readback = self.resources.get(&res_id).is_some_and(|r| r.is_3d || r.blob);
+        if needs_readback && !self.read_back_3d(res_id) {
+            return;
+        }
         let Some(r) = self.resources.get(&res_id) else { return };
         if res_id != self.scanout_resource {
             return;
@@ -174,18 +223,21 @@ impl GpuDev {
         so.frame.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn process_control(&mut self, t: &Transport, c: &VirtqChain, written: &mut u32) {
-        let cmd = t.gather_readable(c);
+    fn process_control(&mut self, t: &Transport, c: &VirtqChain, written: &mut u32) -> bool {
+        let mut cmd = t.gather_readable(c);
         if cmd.len() < 24 {
-            return;
+            return true;
         }
         let (ty, flags, ctx) = (le::u32_at(&cmd, 0), le::u32_at(&cmd, 4), le::u32_at(&cmd, 16));
         let fence = le::u64_at(&cmd, 8);
-        let u = |off: usize| le::u32_at(&cmd, off);
-
+        let ring = cmd[20];
         let mut resp = vec![0u8; 24];
         let mut rtype = RESP_OK_NODATA;
 
+        if let Some(response) = self.process_3d(t, ty, &mut cmd, &mut resp) {
+            rtype = response;
+        } else {
+        let u = |off: usize| le::u32_at(&cmd, off);
         match ty {
             GET_DISPLAY_INFO => {
                 rtype = RESP_OK_DISPLAY_INFO;
@@ -210,14 +262,17 @@ impl GpuDev {
                         rtype = RESP_ERR_OUT_OF_MEMORY;
                     } else {
                         pixels.resize(w as usize * h as usize * 4, 0);
-                        self.resources.insert(id, Resource { format: fmt, width: w, height: h, pixels, backing: Vec::new() });
+                        self.resources.insert(id, Resource { format: fmt, width: w, height: h, pixels, backing: Vec::new(), ..Resource::default() });
                     }
                 }
             }
             RES_UNREF => {
                 let id = u(24);
-                if self.resources.remove(&id).is_none() {
+                if !self.resources.contains_key(&id) {
                     rtype = RESP_ERR_INVALID_RESOURCE;
+                } else {
+                    self.destroy_resource(id);
+                    self.resources.remove(&id);
                 }
                 if id == self.scanout_resource {
                     self.scanout_resource = 0;
@@ -254,7 +309,14 @@ impl GpuDev {
                 match self.resources.get_mut(&id) {
                     None => rtype = RESP_ERR_INVALID_RESOURCE,
                     Some(r) => {
-                        if x + w > r.width as u64 || y + h > r.height as u64 || r.backing.is_empty() {
+                        if r.is_3d {
+                            let renderer = self.renderer.as_ref().expect("3D resource without renderer").clone();
+                            let b = Box3d { x: x as u32, y: y as u32, z: 0, w: w as u32, h: h as u32, d: 1 };
+                            rtype = match renderer.transfer_write(id, 0, 0, 0, 0, b, offset) {
+                                0 => RESP_OK_NODATA,
+                                _ => RESP_ERR_INVALID_PARAMETER,
+                            };
+                        } else if x + w > r.width as u64 || y + h > r.height as u64 || r.backing.is_empty() {
                             rtype = RESP_ERR_INVALID_PARAMETER;
                         } else {
                             let stride = r.width as u64 * 4;
@@ -283,27 +345,78 @@ impl GpuDev {
                             rtype = RESP_ERR_INVALID_PARAMETER;
                         } else {
                             r.backing = (0..n).map(|i| (le::u64_at(&cmd, 32 + i * 16), le::u32_at(&cmd, 32 + i * 16 + 8))).collect();
+                            if r.is_3d {
+                                if !self.build_iov(t, id) {
+                                    rtype = RESP_ERR_INVALID_PARAMETER;
+                                } else {
+                                    let renderer = self.renderer.as_ref().expect("3D resource without renderer").clone();
+                                    let r = self.resources.get(&id).expect("resource disappeared");
+                                    if renderer.attach_iov(id, &r.iov) != 0 {
+                                        rtype = RESP_ERR_UNSPEC;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            RES_DETACH_BACKING => match self.resources.get_mut(&u(24)) {
-                None => rtype = RESP_ERR_INVALID_RESOURCE,
-                Some(r) => r.backing.clear(),
-            },
+            RES_DETACH_BACKING => {
+                let id = u(24);
+                if self.resources.get(&id).is_some_and(|r| r.is_3d) {
+                    if let Some(renderer) = self.renderer.clone() {
+                        renderer.detach_iov(id);
+                    }
+                }
+                match self.resources.get_mut(&id) {
+                    None => rtype = RESP_ERR_INVALID_RESOURCE,
+                    Some(r) => {
+                        r.backing.clear();
+                        r.iov.clear();
+                    }
+                }
+            }
             other => {
                 trace_once!(format!("gpu-cmd-{other:x}"), "virtio-gpu: unsupported control command 0x{:x}", other);
                 rtype = RESP_ERR_UNSPEC;
             }
         }
+        }
+
+        self.finish_control(t, c, resp, rtype, flags, fence, ctx, ring, written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_control(
+        &mut self,
+        t: &Transport,
+        c: &VirtqChain,
+        mut resp: Vec<u8>,
+        rtype: u32,
+        flags: u32,
+        fence: u64,
+        ctx: u32,
+        ring: u8,
+        written: &mut u32,
+    ) -> bool {
 
         le::put_u32(&mut resp, 0, rtype);
         if flags & FLAG_FENCE != 0 {
             le::put_u32(&mut resp, 4, flags);
             le::put_u64(&mut resp, 8, fence);
             le::put_u32(&mut resp, 16, ctx);
+            resp[20] = ring;
         }
         *written = t.scatter_writable(c, &resp, 0);
+        if let Some(renderer) = self.renderer.clone() {
+            if flags & FLAG_FENCE != 0 {
+                let per_ring = flags & FLAG_RING_IDX != 0;
+                if renderer.create_fence(ctx, ring, per_ring, fence) == 0 {
+                    self.pending.push_back(gpu3d::PendingFence { head: c.head, written: *written, ctx, ring, per_ring, fence });
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -312,8 +425,8 @@ impl VirtioDevice for GpuDev {
         let mut any = false;
         while let Some(c) = t.pop_chain(q) {
             let mut written = 0;
-            if q == 0 {
-                self.process_control(t, &c, &mut written);
+            let complete = if q == 0 {
+                self.process_control(t, &c, &mut written)
             } else {
                 // cursor queue: this display has no hardware cursor plane
                 let cmd = t.gather_readable(&c);
@@ -321,9 +434,12 @@ impl VirtioDevice for GpuDev {
                 if ty != UPDATE_CURSOR && ty != MOVE_CURSOR {
                     trace_once!(format!("gpu-cursor-{ty:x}"), "virtio-gpu: unknown cursor command 0x{:x}", ty);
                 }
+                true
+            };
+            if complete {
+                t.push_used(q, c.head, written);
+                any = true;
             }
-            t.push_used(q, c.head, written);
-            any = true;
         }
         if any {
             t.notify_queue(q);
@@ -339,9 +455,15 @@ impl VirtioDevice for GpuDev {
     }
 
     fn on_reset(&mut self, _t: &mut Transport) {
+        self.release_3d();
         self.resources.clear();
+        self.pending.clear();
         self.scanout_resource = 0;
         lock_scanout(&self.scanout).enabled = false;
+    }
+
+    fn on_bar2_changed(&mut self, _t: &mut Transport, base: u64) {
+        self.remap_blobs(base);
     }
 }
 

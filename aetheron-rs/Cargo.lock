@@ -49,6 +49,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aetheron-gpu"
+version = "0.1.0"
+dependencies = [
+ "aetheron-core",
+ "aetheron-devices",
+ "windows-sys",
+]
+
+[[package]]
 name = "aetheron-host"
 version = "0.1.0"
 dependencies = [
