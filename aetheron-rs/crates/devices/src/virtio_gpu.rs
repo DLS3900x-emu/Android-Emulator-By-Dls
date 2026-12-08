@@ -1,10 +1,14 @@
-//! virtio-gpu 2D device (virtio spec 5.7), one scanout. Pixels flushed by the
-//! guest are converted to BGRA and handed to the host display through a
-//! shared [`ScanoutBuffer`].
+//! virtio-gpu device (virtio spec 5.7), one scanout. The 2D path converts
+//! guest pixels to BGRA. With a [`Renderer3d`], OpenGL ES and Vulkan commands
+//! run on the host GPU, including contexts, blobs and asynchronous fences.
+
+mod gpu3d;
+
+pub use gpu3d::{Box3d, HostBuffer, Renderer3d, ResourceCreate3d, HOST_VISIBLE_SIZE};
 
 use crate::virtio_pci::{Transport, VirtioDevice, VirtioPci, VirtqChain};
-use aetheron_core::{le, trace_once, GuestMemory};
-use std::collections::HashMap;
+use aetheron_core::{le, trace_once, GuestMapper, GuestMemory};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -26,6 +30,10 @@ const RESP_ERR_INVALID_SCANOUT: u32 = 0x1202;
 const RESP_ERR_INVALID_RESOURCE: u32 = 0x1203;
 const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 const FLAG_FENCE: u32 = 1;
+const FLAG_RING_IDX: u32 = 2;
+const FEATURE_VIRGL: u64 = 1 << 0;
+const FEATURE_RESOURCE_BLOB: u64 = 1 << 3;
+const FEATURE_CONTEXT_INIT: u64 = 1 << 4;
 const MAX_DIMENSION: u32 = 16384;
 
 /// Host-side copy of the guest's visible scanout, read by the renderer.
@@ -73,11 +81,22 @@ fn format_offsets(fmt: u32) -> Option<(usize, usize, usize)> {
 
 #[derive(Default)]
 struct Resource {
+    is_3d: bool,
+    blob: bool,
+    blob_mem: u32,
+    blob_size: u64,
     format: u32,
     width: u32,
     height: u32,
+    stride: u32,
+    offset: u32,
     pixels: Vec<u8>, // width*height*4, guest format
     backing: Vec<(u64, u32)>,
+    iov: Vec<HostBuffer>,
+    map_hva: *mut u8,
+    map_size: u64,
+    map_offset: u64,
+    mapped: bool,
 }
 
 pub struct GpuDev {
@@ -87,6 +106,12 @@ pub struct GpuDev {
     resources: HashMap<u32, Resource>,
     scanout_resource: u32,
     scan: (u32, u32, u32, u32), // visible rectangle x, y, w, h of that resource
+    renderer: Option<Arc<dyn Renderer3d>>,
+    mapper: Option<Arc<dyn GuestMapper>>,
+    contexts: HashMap<u32, bool>,
+    mapped_base: u64,
+    pending: VecDeque<gpu3d::PendingFence>,
+    fence_state: Arc<gpu3d::FenceState>,
 }
 
 pub type VirtioGpu = VirtioPci<GpuDev>;
@@ -95,7 +120,26 @@ impl VirtioPci<GpuDev> {
     pub fn new_gpu(mem: Arc<dyn GuestMemory>, scanout: SharedScanout, width: u32, height: u32) -> VirtioGpu {
         let mut t = Transport::new(mem, 16, 0x038000, 2, 256, 16);
         le::put_u32(&mut t.device_config, 8, 1); // num_scanouts
-        VirtioPci::new(t, GpuDev { scanout, width, height, resources: HashMap::new(), scanout_resource: 0, scan: (0, 0, 0, 0) })
+        VirtioPci::new(t, GpuDev::new_2d(scanout, width, height))
+    }
+}
+
+impl GpuDev {
+    fn new_2d(scanout: SharedScanout, width: u32, height: u32) -> Self {
+        Self {
+            scanout,
+            width,
+            height,
+            resources: HashMap::new(),
+            scanout_resource: 0,
+            scan: (0, 0, 0, 0),
+            renderer: None,
+            mapper: None,
+            contexts: HashMap::new(),
+            mapped_base: 0,
+            pending: VecDeque::new(),
+            fence_state: Arc::new(gpu3d::FenceState::new()),
+        }
     }
 }
 
@@ -122,6 +166,10 @@ fn copy_from_backing(mem: &dyn GuestMemory, backing: &[(u64, u32)], mut offset: 
 
 impl GpuDev {
     fn flush_to_scanout(&mut self, res_id: u32, x: u32, y: u32, w: u32, h: u32) {
+        let needs_readback = self.resources.get(&res_id).is_some_and(|r| r.is_3d || r.blob);
+        if needs_readback && !self.read_back_3d(res_id) {
+            return;
+        }
         let Some(r) = self.resources.get(&res_id) else { return };
         if res_id != self.scanout_resource {
             return;
